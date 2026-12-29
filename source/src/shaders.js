@@ -158,33 +158,37 @@ fn kar(c: vec3f) -> vec4f { let w = 1. / (1. + max(c.r, max(c.g, c.b))); return 
 }
 `;
 
-// animated water texture: r = caustic, ba = surface slope
+// animated water texture, made again every frame. It is one patch of sea surface that repeats (the wave vectors are whole
+// numbers), and everything that shows the water reads it: r = how much sunlight the short waves gather below each point,
+// g = the same for the long waves, ba = the slope of the surface. r and g are 1 on average.
+// The light pattern is not painted: a wave bends the sunlight like a lens, and where the surface curves the right way the
+// light is gathered into the bright lines seen on the sea floor. For small waves the brightness below a point of the
+// surface is 1 / |det(1 + f H)|, H being the curvature of the surface there and f how far down the light has travelled.
 const W_WATER = W_FS + /*wgsl*/`
 @group(0) @binding(0) var<uniform> tm: vec4f;
-fn caus(uv: vec2f, t: f32) -> f32 {
-  let p = uv * 6.2831853;
-  var i = p; var c = 0.;
-  for (var n = 1; n <= 5; n++) {
-    let tt = t * (1. - 3.5 / f32(n));
-    i = p + vec2f(cos(tt - i.x) + sin(tt + i.y), sin(tt - i.y) + cos(tt + i.x));
-    let s = sin(i.x + tt); let k = cos(i.y + tt);
-    c += abs(s * k) / (1.25 * sqrt(s * s + k * k) + 1e-4);
-  }
-  c = 1.17 - pow(c / 5., 1.4);
-  return pow(abs(c), 8.);
-}
-const WK = array<vec3f, 10>(vec3f(1., 2., 1.), vec3f(-2., 1., .9), vec3f(3., 1., .6), vec3f(1., -4., .5), vec3f(4., 3., .4),
-  vec3f(-3., 5., .32), vec3f(6., -2., .28), vec3f(5., 7., .2), vec3f(-8., 3., .18), vec3f(2., 11., .14));
+// the waves: xy = wave vector (whole numbers), z = size, w = where in its cycle it starts. Most run one way, as wind-blown
+// waves do, some up to 90 degrees off; each travels at its own speed, so the pattern keeps changing shape as it drifts
+const WK = array<vec4f, 20>(
+  vec4f(1., 1., 1., 3.461), vec4f(2., -1., .80, 4.449), vec4f(-1., 2., .62, 1.828), vec4f(3., 1., .50, 3.210), vec4f(1., -3., .42, 5.611),
+  vec4f(2., 3., .40, 5.632), vec4f(4., -1., .34, 0.789), vec4f(-3., 2., .26, 1.302), vec4f(4., 3., .25, 0.323), vec4f(1., 5., .22, 2.770),
+  vec4f(5., -3., .20, 0.188), vec4f(6., 1., .17, 2.870), vec4f(-2., 5., .13, 4.079), vec4f(3., -6., .12, 1.750), vec4f(7., 3., .12, 4.249),
+  vec4f(5., 6., .10, 3.713), vec4f(8., -2., .09, 0.151), vec4f(-4., 7., .06, 3.511), vec4f(9., 4., .07, 1.629), vec4f(2., -9., .05, 2.608));
+const WSPEED = .6;                        // how fast the water moves (1 = about twice walking pace for the longest waves)
+const WFF = .30; const WFC = .42;         // focusing of the short and of the long waves (more = more and sharper lines)
 @fragment fn fs(@builtin(position) fc: vec4f) -> @location(0) vec4f {
-  let uv = fc.xy / ${WATER}.; let t = tm.x;
-  let c = caus(uv, t * .45 + 23.);
-  let wu = uv + .02 * vec2f(sin(6.2831853 * (uv.y * 2. + .1 * t)), cos(6.2831853 * (uv.x * 3. - .07 * t)));
-  var s = vec2f(0.);
-  for (var i = 0; i < 10; i++) {
-    let k = WK[i];
-    s += k.xy * k.z * cos(dot(k.xy, wu) * 6.2831853 + t * (.5 + .35 * sqrt(length(k.xy))) * select(-1., 1., (i & 1) == 0) + f32(i) * 1.7);
+  let uv = fc.xy / ${WATER}.; let t = tm.x * WSPEED;
+  var s = vec2f(0.); var hf = vec3f(0.); var hc = vec3f(0.);   // slope; curvature (xx, yy, xy) from the short and from the long waves
+  for (var i = 0; i < 20; i++) {
+    let k = WK[i]; let kk = length(k.xy); let a = k.z / kk;
+    let th = dot(k.xy, uv) * 6.2831853 - t * (.5 + .35 * sqrt(kk)) + k.w;
+    s += k.xy * (a * cos(th));
+    let cu = vec3f(k.x * k.x, k.y * k.y, k.x * k.y) * (-a * sin(th));
+    if (kk > 2.9) { hf += cu; }           // the longest waves are left out of the fine pattern: they would show its repeat
+    if (kk < 4.6) { hc += cu; }
   }
-  return vec4f(c, c, s * .06);
+  let df = (1. + WFF * hf.x) * (1. + WFF * hf.y) - WFF * WFF * hf.z * hf.z;
+  let dc = (1. + WFC * hc.x) * (1. + WFC * hc.y) - WFC * WFC * hc.z * hc.z;
+  return vec4f(1. / (1.98 * sqrt(df * df + .0256)), 1. / (1.576 * sqrt(dc * dc + .09)), s * .2);   // 1.98 and 1.576 make r and g average 1; the small numbers set how thin the bright lines can get
 }
 `;
 
@@ -217,6 +221,28 @@ fn fogIn(ro: vec3f, rd: vec3f, d: f32, z: f32, sun: vec3f) -> vec3f {
 }
 `;
 
+// How the scene reads the water texture. The caustics on everything below and the surface seen from underneath use the
+// same two lookups, so the light on the floor belongs to the waves overhead. Needs the uniform `g` (time is g.cam.w).
+//   layer 1: the texture laid out WL1 metres wide (its r channel: the fine light pattern)
+//   layer 2: the same texture turned 37 degrees and WL2 metres wide (its g channel: the large pattern). Its slope also
+//            pushes layer 1's lookup about (WKW), so no two repeats of layer 1 look alike.
+// Before either lookup the position is bent by a metre or two over 50 to 150 m (wbend), so repeats never line up in rows,
+// and wpatch makes livelier and calmer stretches of water tens of metres across that drift slowly.
+const S_WAT = /*wgsl*/`
+const WL1 = 7.3; const WL2 = 17.9; const WKW = .2;
+fn wbend(q: vec2f) -> vec2f {
+  let t = g.cam.w;
+  if (LOW) { return q + 1.2 * vec2f(sin(q.y * .071 + t * .041), cos(q.x * .083 - t * .037)); }
+  return q + 1.2 * vec2f(sin(q.y * .071 + t * .041) + .6 * sin(q.x * .113 - q.y * .049 - t * .03), cos(q.x * .083 - t * .037) + .6 * sin(q.x * .041 + q.y * .127 + t * .023));
+}
+fn wuv2(w: vec2f) -> vec2f { return vec2f(.8 * w.x - .6 * w.y, .6 * w.x + .8 * w.y) / WL2 + vec2f(.31, .17); }
+fn wpatch(q: vec2f) -> f32 {
+  let t = g.cam.w;
+  if (LOW) { return 1. + .3 * sin(q.x * .043 + q.y * .031 + t * .031); }
+  return 1. + .32 * sin(q.x * .043 + t * .031 + 1.3 * sin(q.y * .031 - t * .021)) * cos(q.y * .037 - t * .017);
+}
+`;
+
 const S_B = S_G + /*wgsl*/`
 @group(0) @binding(0) var<uniform> g: G;
 @group(0) @binding(1) var sR: sampler;
@@ -227,6 +253,7 @@ const S_B = S_G + /*wgsl*/`
 @group(0) @binding(6) var tD: texture_2d<f32>;
 @group(0) @binding(7) var tV: texture_3d<f32>;
 @group(0) @binding(8) var tM: texture_2d<f32>;
+${S_WAT}
 fn shUV(p: vec3f) -> vec3f { let s = g.sm * vec4f(p, 1.); return vec3f(s.x * .5 + .5, .5 - s.y * .5, s.z - .0007); }
 fn shadow1(p: vec3f) -> f32 { let s = shUV(p); return textureSampleCompareLevel(tSh, sS, s.xy, s.z); }
 fn shadow4(p: vec3f) -> f32 {
@@ -240,18 +267,33 @@ fn shadow9(p: vec3f) -> f32 {
   for (var x = -1; x <= 1; x++) { for (var y = -1; y <= 1; y++) { a += textureSampleCompareLevel(tSh, sS, s.xy + vec2f(f32(x), f32(y)) * e, s.z); } }
   return a / 9.;
 }
+// the point of the surface that the sunlight reaching p came through
 fn cuv(p: vec3f) -> vec2f { return p.xz - g.sun.xz * (p.y / g.sun.y); }
+// Caustics: how much brighter (or dimmer) the sun is at p than its average, about 3.3 on average as before, with a little
+// colour at the edges of the bright lines. d = distance from the eye (beyond 35 m it fades to a flat value).
+// Near the surface the fine pattern is crisp; further down it softens and the large pattern takes over, as in the sea.
+// Texture lookups: 4 (2 on Low detail, which leaves the colour fringe out).
+fn causI(fine: vec3f, B: vec4f, dp: f32, q: vec2f) -> vec3f {
+  let kc = .3 + .4 * dp;
+  let I = (1. + (fine - 1.) * (1. - .1 * dp)) * (1. - kc + kc * B.g);
+  return pow(max(I, vec3f(0.)), vec3f(.8)) * wpatch(q);      // the power tames the peaks: thin lines many times the average would glare
+}
 fn caus(p: vec3f, d: f32) -> vec3f {
-  let q = cuv(p);
-  let o = vec2f(.004, .0025);
-  let a = vec3f(textureSample(tW, sR, q / 3.3 + o).r, textureSample(tW, sR, q / 3.3).r, textureSample(tW, sR, q / 3.3 - o).r);
-  let b = textureSample(tW, sR, q.yx / 6.9 + .37).r;
-  let c = min(pow(a, vec3f(2.3)) * 5. * (.45 + b * 1.3), vec3f(4.));
+  let q = cuv(p); let w = wbend(q); let dp = sat(-p.y / 34.);
+  let B = textureSample(tW, sR, wuv2(w));
+  let u = w / WL1 + B.ba * WKW; let soft = dp * .35;
+  var a: vec3f;
+  if (LOW) { a = vec3f(textureSampleBias(tW, sR, u, soft).r); }
+  else { let o = vec2f(.0018, .0011); a = vec3f(textureSampleBias(tW, sR, u + o, soft).r, textureSampleBias(tW, sR, u, soft).r, textureSampleBias(tW, sR, u - o, soft).r); }
+  let c = min(causI(a, B, dp, q) * 4.1, vec3f(6.));
   return mix(c, vec3f(.33), ss(35., 100., d));
 }
+// the same in grey and a third dimmer, for leaves and (on Low detail) the animals: 2 lookups
 fn caus2(p: vec3f, d: f32) -> f32 {
-  let q = cuv(p);
-  let c = min(pow(textureSample(tW, sR, q / 4.1).r, 1.4) * 2.6 * (.45 + textureSample(tW, sR, q.yx / 6.9 + .37).r * 1.3), 2.6);
+  let q = cuv(p); let w = wbend(q); let dp = sat(-p.y / 34.);
+  let B = textureSample(tW, sR, wuv2(w));
+  let a = textureSampleBias(tW, sR, w / WL1 + B.ba * WKW, dp * .35).r;
+  let c = min(causI(vec3f(a), B, dp, q).x * 2.7, 4.);
   return mix(c, .33, ss(35., 100., d));
 }
 fn sunE(y: f32, z: f32) -> vec3f { return SUNC * exp(kd(z) * (min(y, 0.) / g.sun.y)) * (.5 + .5 * sat(-y / 30.)); }
@@ -385,7 +427,10 @@ override FAR: f32 = 150.;
 struct LI { @location(0) a: vec4f, @location(1) b: vec4f, @location(2) c: vec4f };
 struct LO { @builtin(position) cp: vec4f, @location(0) wp: vec3f, @location(1) n: vec3f, @location(2) uv: vec2f,
   @location(3) @interpolate(flat) col: vec3f, @location(4) @interpolate(flat) pr: vec4f,
-  @location(5) @interpolate(flat) sd: vec2f, @location(6) @interpolate(flat) spc: vec3f };
+  @location(5) @interpolate(flat) sd: vec2f, @location(6) @interpolate(flat) spc: vec3f, @location(7) @interpolate(flat) knd: f32 };
+// The current: the sway below travels along CUR, and the plants that show a direction (seagrass, the bull kelp's
+// streamers) are planted leaning the other way, downstream (FLOW in world.js is -CUR).
+const CUR = vec2f(.877, .481);
 fn sway(p: vec2f, h: f32, t: f32) -> vec2f {
   let ph = dot(p, vec2f(.031, .017));
   let a = .024 * pow(max(h, 0.), 1.25);
@@ -407,7 +452,11 @@ fn pal(h: f32) -> vec3f {
   let cy = cos(i.b.x); let sy = sin(i.b.x); let ct = cos(i.b.y); let st = sin(i.b.y);
   let d = vec3f(st * cy, ct, st * sy); let pe = vec3f(ct * cy, -st, ct * sy); let sd = vec3f(-sy, 0., cy);
   // per type: x sparkle prob, y translucency, z iridescence, w emissive
+  // new species also set: mead = how far the whole stand leans and straightens together as the current pulses, rufA/rf =
+  // ruffle of the edges (size, waves along the blade), twK = twist, knd = what fsV paints (1 feather, 2 lettuce, 3 seagrass,
+  // 4 stalk, 5 streamer)
   var col = vec3f(0.); var pr = vec4f(0.); var spc = vec3f(0.); var shp = vec2f(.75, .7); var wav = 1.; var fls = 1.;
+  var mead = 0.; var rufA = 1.; var rf = 10.; var twK = 1.; var knd = 0.;
   let hsel = hs(s1 * 13.7 + s2 * 71.3);
   switch ty {
     case 0 { col = mix(vec3f(.11, .125, .022), vec3f(.04, .10, .04), s1); col = mix(col, vec3f(.25, .17, .025), step(.72, s2)); pr = vec4f(.24, .9, 0., 0.); spc = pal(hsel * .72); shp = vec2f(.5, .32); wav = 1.9; }
@@ -417,10 +466,21 @@ fn pal(h: f32) -> vec3f {
     case 4 { col = mix(vec3f(.30, .15, .02), vec3f(.42, .25, .04), s1); pr = vec4f(.2, 1., .1, 0.); spc = vec3f(1., .85, .5); shp = vec2f(.5, .4); wav = 1.8; }
     case 5 { col = mix(vec3f(.85, .05, .40), vec3f(.60, .10, .80), step(.7, s1)); col = mix(col, vec3f(.95, .25, .55), step(.75, s2)); pr = vec4f(.22, .8, 0., .30); spc = vec3f(1., .35, .8); shp = vec2f(.6, .6); fls = 2.; }
     case 6 { col = mix(vec3f(.80, .16, .16), vec3f(.92, .36, .42), s1); pr = vec4f(.06, 1., 0., .10); spc = vec3f(1., .5, .5); shp = vec2f(.4, .3); wav = 2.; }
+    // 8 seagrass: long narrow ribbons, a few yellowing
+    case 8 { col = mix(vec3f(.035, .12, .04), vec3f(.065, .17, .05), s1); col = mix(col, vec3f(.14, .15, .04), step(.82, s2)); pr = vec4f(0., .7, 0., .008); shp = vec2f(.08, .14); wav = .45; fls = .5; mead = .46; twK = .45; rufA = .3; knd = 3.; }
+    // 9 bull kelp stalk (drawn facing the eye so it reads as a round stem), 10 its streamers
+    case 9 { col = mix(vec3f(.17, .13, .03), vec3f(.23, .17, .04), s1); pr = vec4f(0., .3, 0., 0.); wav = 0.; fls = 0.; twK = 0.; rufA = 0.; knd = 4.; }
+    case 10 { col = mix(vec3f(.16, .12, .022), vec3f(.24, .17, .03), s1); pr = vec4f(.12, .9, .08, 0.); spc = vec3f(1., .85, .5); shp = vec2f(.3, .3); wav = 1.3; mead = .16; rufA = 1.2; rf = 17.; knd = 5.; }
+    // 11 sea lettuce: broad thin sheets, strongly ruffled, light shows through
+    case 11 { col = mix(vec3f(.06, .26, .035), vec3f(.11, .34, .05), s1); col = mix(col, vec3f(.16, .37, .06), step(.8, s2)); pr = vec4f(0., 1.0, .1, .015); shp = vec2f(.62, .18); wav = .5; fls = .8; rufA = .55; rf = 14.; twK = .3; knd = 2.; }
+    // 12 red feather seaweed: the frond is one blade, cut into a feather by fsV; a little colour of its own keeps it red at depth
+    case 12 { col = mix(vec3f(.72, .06, .10), vec3f(.46, .035, .14), s1); col = mix(col, vec3f(.88, .15, .10), step(.84, s2)); pr = vec4f(0., .85, 0., .3); shp = vec2f(.5, .45); wav = 1.2; fls = 1.4; rufA = .5; twK = .6; knd = 1.; }
     default { col = mix(vec3f(.05, .40, .36), vec3f(.10, .52, .58), s1); pr = vec4f(.1, .9, .2, .04); spc = vec3f(.3, 1., .9); shp = vec2f(.6, .5); }
   }
   pr.x = step(hs(s1 * 91.7 + s2 * 37.1 + i.b.x), pr.x);
-  let k = (i.c.w - .3) * 2.0 + sin(t * (.8 + s1) * fls + s2 * 40. + hA * .25) * .10 * fls;
+  // the stand's own pulse: the slow part keeps time with the kelp's sway, the quicker part is a wave that runs over the patch
+  let pulse = .6 * sin(t * .5 + dot(i.a.xz, vec2f(.031, .017))) + .4 * sin(t * 1.15 + dot(i.a.xz, CUR) * .7 + s1 * .8);
+  let k = (i.c.w - .3) * 2.0 + sin(t * (.8 + s1) * fls + s2 * 40. + hA * .25) * .10 * fls + mead * pulse;
   let wph = v * (3. + 5. * s2) + s1 * 30. + t * 1.1;
   let wv = sin(wph) * .12 * wav;
   let kq = k * 1.7; let ka = select(kq, .06, abs(kq) < .06);
@@ -428,20 +488,21 @@ fn pal(h: f32) -> vec3f {
   let c = i.a.xyz + len * (d * (sK / ka) + pe * ((1. - cK) / ka + wv * v));
   let sl = sK + wv + cos(wph) * .10 * wav * v * (3. + 5. * s2);
   let N = normalize(pe * cK - d * sl); let T0 = normalize(d * cK + pe * sl);
-  let tw = (s1 - .5) * 2.4 * v + sin(t * .9 + s2 * 20.) * .25 * v;
-  let S = sd * cos(tw) + N * sin(tw); let N2 = N * cos(tw) - sd * sin(tw);
-  let shape = pow(max(sin(3.14159 * pow(v, shp.x)), 0.), shp.y);
+  let tw = ((s1 - .5) * 2.4 * v + sin(t * .9 + s2 * 20.) * .25 * v) * twK;
+  var S = sd * cos(tw) + N * sin(tw); var N2 = N * cos(tw) - sd * sin(tw);
+  let shape = select(pow(max(sin(3.14159 * pow(v, shp.x)), 0.), shp.y), 1., ty == 9);
   let shp_ = g.res.x == 0.;
+  if (ty == 9 && !shp_) { S = normalize(cross(T0, g.cam.xyz - c)); N2 = cross(S, T0); }
   let cd = distance(i.a.xyz, g.cam.xyz); let far = FAR * g.mis.z;
   let nearK = select(1. - ss(26., 40., cd), 0., shp_);
   let farK = select((1. - ss(far * .8, far, cd)) * ss(.6, 2.2, distance(c, g.cam.xyz)) * ss(len * 1.1 + .5, len * 2.2 + 1.2, distance(i.a.xyz + d * (len * .5), g.cam.xyz)), 1., shp_);
-  let ruf = sin(v * 10. + s2 * 30. + t * .6) * i.b.z * .36 * u * shape2(v) * nearK;
+  let ruf = sin(v * rf + s2 * 30. + t * .6) * i.b.z * .36 * rufA * u * shape2(v) * nearK;
   var p = c + S * (u * farK * select(i.b.z * .5 * shape, select(max(i.b.z * .5, .09) * shape, 0., ty == 1), shp_));
   p += N2 * ruf;
   let sw = sway(i.a.xz, hA + (p.y - i.a.y), t);
   p.x += sw.x; p.z += sw.y;
-  o.cp = g.vp * vec4f(p, 1.); o.wp = p; o.n = normalize(N2 + S * u * .55 - T0 * cos(v * 10. + s2 * 30. + t * .6) * u * .7 * nearK); o.uv = vec2f(u, v);
-  o.col = col; o.pr = pr; o.sd = vec2f(s1, s2); o.spc = spc;
+  o.cp = g.vp * vec4f(p, 1.); o.wp = p; o.n = normalize(N2 + S * u * select(.55, 1.6, ty == 9) - T0 * cos(v * rf + s2 * 30. + t * .6) * u * .7 * min(rufA, 1.8) * nearK); o.uv = vec2f(u, v);
+  o.col = col; o.pr = pr; o.sd = vec2f(s1, s2); o.spc = spc; o.knd = knd;
   return o;
 }
 struct GO { @builtin(position) cp: vec4f, @location(0) uv: vec2f, @location(1) @interpolate(flat) col: vec3f };
@@ -495,12 +556,114 @@ struct GO { @builtin(position) cp: vec4f, @location(0) uv: vec2f, @location(1) @
   c += i.spc * i.pr.x * (.1 + tw) * m * lit * .6;
   return fin(fog(c, i.wp, z));
 }
+
+// ---------------------------------------------------------------- the four species added in this fork
+// fsV: the fragment shader of the new plants (seagrass, bull kelp stalk and streamers, sea lettuce, red feather seaweed).
+// Lit exactly like fs above; what differs is the skin painted from uv (u across the blade -1..1, v along it 0..1) and,
+// for two of them, the outline: the red frond is cut into a feather and the lettuce gets a scalloped edge. The cut-outs
+// close with distance, so far tufts are solid, a little darker, and do not shimmer.
+@fragment fn fsV(i: LO, @builtin(front_facing) ff: bool) -> @location(0) vec4f {
+  let dist = length(i.wp - g.cam.xyz);
+  let ca = caus2(i.wp, dist);
+  var n = normalize(i.n); if (!ff) { n = -n; }
+  let V = normalize(g.cam.xyz - i.wp); let L = g.sun.xyz;
+  let z = zone(i.wp);
+  let lt = textureSample(tD, sR, vec2f(i.uv.x * .13 + i.sd.x * 3.7, i.uv.y * .8 + i.sd.y * 5.3));
+  let vv = vol(i.wp + vec3f(0., .8, 0.));
+  let E = sunE(i.wp.y, z) * shadow1(i.wp + L * .3);
+  let ndl = dot(n, L);
+  let u = i.uv.x; let v = i.uv.y; let au = abs(u); let s1 = i.sd.x; let s2 = i.sd.y;
+  let nearD = ss(30., 8., dist);                                       // fine detail only up close
+  var alb = i.col * (.55 + .9 * lt.b) * (.7 + .6 * lt.a);
+  var cut = false; var tr0 = i.pr.y;
+  if (i.knd < 1.5) {                                                    // red feather: a stem with side branches that lean toward the tip
+    let far = ss(14., 30., dist);
+    let pin = fract(v * 17. - au * 1.1 + s1 * 7.);
+    let duty = mix(.6 * (1. - .5 * au * au), 1.05, far);
+    cut = au > .09 && (pin > duty || v < .1);
+    alb *= mix(1., .66, far) * (.75 + .5 * ss(.0, .5, pin)) * mix(.6, 1.15, v);
+    alb = mix(alb, i.col * .45, ss(.11, .05, au));                     // the darker stem down the middle
+  } else if (i.knd < 2.5) {                                             // sea lettuce: fan veins, pale thin margin, scalloped edge
+    let edge = 1. - .2 * (.5 + .5 * sin(v * 43. + s1 * 40. + u * 2.)) * ss(.04, .3, v) * (1. - ss(12., 26., dist));
+    cut = au > edge;
+    alb *= mix(.62, 1.1, v) * (1. - .28 * nearD * ss(.72, 1., sin(au * 21. - v * 9. + s2 * 30.)));
+    alb = mix(alb, alb * vec3f(1.25, 1.2, .8), ss(.55, 1., au));       // the margin is thinner: paler, yellower
+    tr0 *= .75 + .5 * ss(.3, 1., au);
+  } else if (i.knd < 3.5) {                                             // seagrass: parallel veins, pale base, tips browning
+    alb *= mix(.62, 1.05, ss(0., .3, v)) * (1. - .2 * nearD * ss(.3, 1., sin(u * 11.)));
+    alb = mix(alb, vec3f(.21, .17, .05) * (.6 + .8 * lt.a), ss(.74, 1., v + (s2 - .5) * .3) * .7);
+    alb = mix(alb, alb * .6 + vec3f(.10, .13, .10), ss(.55, .8, lt.b) * ss(.35, .7, v) * .5);   // patches of pale growth on older blades
+  } else if (i.knd < 4.5) {                                             // bull kelp stalk: smooth and rubbery, faint rings
+    alb *= (.85 + .15 * sin(v * 9. + s1 * 20.)) * (1. - .35 * au * au);
+  } else {                                                             // bull kelp streamers: a midrib and crinkled margins
+    alb *= mix(.75, 1.1, v) * (.7 + .3 * ss(0., .22, au)) * (1. - .3 * nearD * ss(.5, 1., sin(v * 60. - au * 5. + s1 * 40.)));
+  }
+  let ndv = sat(dot(n, V));
+  let ir = .5 + .5 * cos(TAU * (vec3f(0., .33, .67) + ndv * 1.1 + s1 * .22 + v * .5 + .55));
+  alb = mix(alb, alb * .5 + ir * vec3f(.15, .13, .30), i.pr.z * (1. - ndv) * .8);
+  let tr = (max(-ndl, 0.) * .85 + .15) * tr0;
+  let trc = alb * mix(vec3f(1.), vec3f(1.5, 1.4, .75), sat(tr0) * (1. - i.pr.z));
+  let aov = sat((vv.r - .5) * 6.) * mix(.4, 1., v);
+  let am = (amb(i.wp, n, vv.g, z) + amb(i.wp, -n, vv.g, z) * tr0 * .55 * vec3f(1.1, 1.15, .7) + side(i.wp, n, sat((vv.r - .5) * 4.), z) * .6) * (.3 + .7 * aov);
+  var c = E * (.06 + ca * 1.5) * (alb * max(ndl, 0.) + trc * tr) + alb * am;
+  let H = normalize(V + L);
+  let wet = select(1., 2.2, i.knd > 3.5 && i.knd < 4.5);                 // the stalk is glossy
+  c += E * (pow(sat(dot(n, H)), 40.) * (.45 + ir * i.pr.z * 2.) * wet + pow(sat(dot(n, H)), 9.) * .07) + am * ir * i.pr.z * pow(1. - ndv, 3.) * 1.5;
+  c += E * trc * tr0 * pow(sat(dot(-V, L)), 3.) * 1.2;
+  c += alb * i.pr.w * (.5 + 3. * dot(am + E * .3, vec3f(.1, .5, .5)));
+  let tw = pow(.5 + .5 * sin(g.cam.w * (.5 + s2 * 1.4) + s1 * 90.), 5.);
+  c += i.spc * i.pr.x * (.1 + tw) * ss(.2, .0, abs(v - (.35 + .45 * s2))) * (1. - u * u) * (.35 + E.g * 1.2) * .6;
+  let outc = fin(fog(c, i.wp, z));
+  if (cut) { discard; }
+  return outc;
+}
+// The bull kelp's float: one quad per plant turned to the eye, painted as a pear-shaped bulb (a ball that narrows
+// downward into the stalk). a = centre xyz + its height above the plant's foot (so it rides the same sway as the top
+// of the stalk), b = radius, seed, and the x and z lean of the stalk where it arrives.
+struct BO { @builtin(position) cp: vec4f, @location(0) uv: vec2f, @location(1) wp: vec3f, @location(2) @interpolate(flat) ax: vec3f,
+  @location(3) @interpolate(flat) rt: vec3f, @location(4) @interpolate(flat) sd: f32 };
+@vertex fn vsBulb(@builtin(vertex_index) vi: u32, @location(0) a: vec4f, @location(1) b: vec4f) -> BO {
+  var o: BO; let q = vec2f(f32(vi & 1u), f32(vi >> 1u)) * 2. - 1.;
+  var p = a.xyz; let sw = sway(a.xz, a.w, g.cam.w); p.x += sw.x; p.z += sw.y;
+  let ax = normalize(vec3f(b.z, 1., b.w));
+  let rt = normalize(cross(ax, g.cam.xyz - p));
+  if (distance(p, g.cam.xyz) > 150. * g.mis.z) { o.cp = vec4f(0., 0., 2., 1.); return o; }
+  o.uv = vec2f(q.x * 1.08, q.y * 1.95 - .9);                           // in bulb radii: x across, y from -2.85 (the stalk) to 1.05 (the top)
+  let w = p + (rt * o.uv.x + ax * o.uv.y) * b.x;
+  o.cp = g.vp * vec4f(w, 1.); o.wp = w; o.ax = ax; o.rt = rt; o.sd = b.y;
+  return o;
+}
+@fragment fn fsBulb(i: BO) -> @location(0) vec4f {
+  let x = i.uv.x; let y = i.uv.y;
+  let k = sat(-y / 2.6);
+  let r = select(.3 + .7 * (.5 + .5 * cos(3.14159 * k)), sqrt(max(1. - y * y, 0.)), y > 0.);   // the outline: half a ball on top, a neck below
+  let nx = x / max(r, .001); let nz = sqrt(max(1. - nx * nx, 0.));
+  let slope = select(.7 * .5 * 3.14159 / 2.6 * sin(3.14159 * k), y / max(r, .05), y > 0.);     // how fast the outline narrows: tips the normal up or down
+  let fw = cross(i.rt, i.ax);
+  let n = normalize(i.rt * nx + i.ax * slope + fw * nz);
+  let dist = length(i.wp - g.cam.xyz);
+  let V = normalize(g.cam.xyz - i.wp); let L = g.sun.xyz; let z = zone(i.wp);
+  let lt = textureSample(tD, sR, vec2f(nx * .2 + i.sd * 3.7, y * .25 + i.sd * 5.3));
+  let vv = vol(i.wp + vec3f(0., .8, 0.));
+  let E = sunE(i.wp.y, z) * shadow1(i.wp + L * .3);
+  let ca = caus2(i.wp, dist);
+  let ndl = dot(n, L); let ndv = sat(dot(n, V));
+  let alb = mix(vec3f(.12, .09, .02), vec3f(.21, .16, .03), ss(-2.4, .6, y)) * (.7 + .6 * lt.b);
+  let am = (amb(i.wp, n, vv.g, z) + side(i.wp, n, sat((vv.r - .5) * 4.), z) * .6) * (.4 + .6 * sat((vv.r - .5) * 6.));
+  var c = E * (.06 + ca * 1.5) * alb * (max(ndl, 0.) + (max(-ndl, 0.) * .4 + .06) * vec3f(1.5, 1.35, .7)) + alb * am;   // hollow: some light comes through
+  let H = normalize(V + L);
+  c += E * (pow(sat(dot(n, H)), 60.) * .6 + pow(sat(dot(n, H)), 9.) * .05) + am * pow(1. - ndv, 3.) * .35;              // wet and glossy
+  let outc = fin(fog(c, i.wp, z));
+  if (abs(x) > r) { discard; }
+  return outc;
+}
 `;
 
 // ---------------------------------------------------------------- fish + mantas
 const W_ANIM = S_B + /*wgsl*/`
 struct VI { @location(0) p: vec3f, @location(1) n: vec4f, @location(2) a: vec4f, @location(3) b: vec4f };
-struct VO { @builtin(position) cp: vec4f, @location(0) wp: vec3f, @location(1) n: vec3f, @location(2) op: vec3f, @location(3) @interpolate(flat) sd: f32, @location(4) lt: f32 };
+// ax = the vertex aux value (which part of the animal), ex = one number per creature type (how inflated, jetting, style...), both 0 for fish and mantas
+struct VO { @builtin(position) cp: vec4f, @location(0) wp: vec3f, @location(1) n: vec3f, @location(2) op: vec3f, @location(3) @interpolate(flat) sd: f32, @location(4) lt: f32, @location(5) ax: f32, @location(6) ex: f32 };
 @vertex fn vsFish(i: VI) -> VO {
   var o: VO;
   let s = i.b.x; let h = vec3f(hs(s), hs(s + .37), hs(s + .71));
@@ -591,7 +754,16 @@ struct VO { @builtin(position) cp: vec4f, @location(0) wp: vec3f };
 @fragment fn fs(i: VO) -> @location(0) vec4f {
   let v = i.wp - g.cam.xyz; let d = length(v); let V = v / d;
   let fl = ss(260., 60., d);
-  let s = (textureSample(tW, sR, i.wp.xz / 13.).ba + textureSample(tW, sR, i.wp.zx / 4.7 + .2).ba * .7 + textureSample(tW, sR, i.wp.xz / 37. + .6).ba * .8) * fl;
+  // the same two lookups as the caustics (so the light on the floor belongs to these waves), small ripples that fade out by
+  // 70 m, and a long swell: two slow waves 47 m and 83 m long. The ripples are livelier in some stretches than in others.
+  let q = i.wp.xz; let w = wbend(q); let pa = wpatch(q); let t = g.cam.w;
+  let B = textureSample(tW, sR, wuv2(w));
+  let A = textureSample(tW, sR, w / WL1 + B.ba * WKW);
+  let C = textureSample(tW, sR, vec2f(.53 * w.x + .85 * w.y, .53 * w.y - .85 * w.x) / 3.1 + .4);
+  let sb = vec2f(.8 * B.b + .6 * B.a, .8 * B.a - .6 * B.b);            // layers 2 and 3 are turned: turn their slopes back
+  let sc = vec2f(.53 * C.b - .85 * C.a, .85 * C.b + .53 * C.a);
+  let sw = vec2f(.86, .5) * (.07 * cos(dot(q, vec2f(.86, .5)) * .134 - t * .33)) + vec2f(.34, .94) * (.05 * cos(dot(q, vec2f(.34, .94)) * .076 - t * .21 + 1.7));
+  let s = ((A.ba * 1.1 + sc * (.8 * ss(70., 12., d))) * pa + sb * .9 + sw) * fl;
   let n = normalize(vec3f(-s.x * .8, -1., -s.y * .8));
   let ci = sat(dot(V, -n));
   let k = 1. - 1.769 * (1. - ci * ci);
@@ -599,7 +771,9 @@ struct VO { @builtin(position) cp: vec4f, @location(0) wp: vec3f };
   let rr = refract(V, n, 1.33);
   let sd = max(dot(rr, g.sun.xyz), 0.);
   let fr = pow(1. - sqrt(max(k, 0.)), 5.);
-  let sky = (vec3f(.30, .78, 1.) * 1.3 * clamp(1. + 3.8 * (s.x * .6 - s.y * .8), .25, 3.) + vec3f(1., .95, .85) * (pow(sd, 60.) * 1.3 + pow(sd, 500.) * 12.)) * (1. - fr);
+  // the sky through the surface: brighter where a facet leans toward the sun, with a broad glow and a hard glitter round it
+  let lean = dot(s, normalize(g.sun.xz));
+  let sky = (vec3f(.30, .78, 1.) * 1.3 * clamp(1. + 3.2 * lean, .3, 2.8) + vec3f(1., .95, .85) * (pow(sd, 60.) * 1.3 + pow(sd, 500.) * 12.)) * (1. - fr);
   let z = zone(i.wp);
   let R = reflect(V, n);
   let refl = fogIn(i.wp, R, 300., z, g.sun.xyz) * 1.15;
@@ -711,7 +885,7 @@ const W_RAYS = S_G + W_FS + /*wgsl*/`
     let s = g.sm * vec4f(p, 1.);
     let vis = textureSampleCompareLevel(tSh, sS, vec2f(s.x * .5 + .5, .5 - s.y * .5), s.z - .0006);
     let q = p.xz - sx.xz * (p.y / sx.y);
-    let pat = ss(.3, .7, textureSampleLevel(tW, sR, q / 27., 2.5).r) * ss(.15, .6, textureSampleLevel(tW, sR, q.yx / 11. + .3, 2.).r);
+    let pat = ss(.17, .42, textureSampleLevel(tW, sR, q / 27., 2.5).g) * ss(.08, .35, textureSampleLevel(tW, sR, q.yx / 11. + .3, 2.).g);   // the large light pattern, blurred: shafts where it is bright
     let o = textureSampleLevel(tV, sC, (p - vec3f(-192., -56., -192.)) / vec3f(384., 60., 384.), 0.).r;
     let mist = sat(1. - (o - .5) * 3.4);
     acc += exp(-sgz * t + k * (p.y / sx.y)) * (vis * (.012 + pat * 6.) * (1. + 1.2 * mist * mist));
